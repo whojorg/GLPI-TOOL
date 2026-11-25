@@ -18,3 +18,4 @@ pythonpath = ["src"]
 
 [tool.crewai]
 type = "tool"
+project_id = "5c11950b-8195-4e5b-86da-e4c6b51d2251"
