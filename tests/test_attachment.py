@@ -86,6 +86,7 @@ def _reset(monkeypatch):
     _FakeGlpi.web_hits = 0
     monkeypatch.delenv("GLPI_APP_TOKEN", raising=False)
     monkeypatch.delenv("GLPI_USER_TOKEN", raising=False)
+    monkeypatch.delenv("GLPI_PROFILE", raising=False)
 
 
 def _tool(glpi, tmp_path, **kw):

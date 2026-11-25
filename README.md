@@ -1,13 +1,34 @@
 # glpi_tools
 
-Tools CrewAI de **leitura** do GLPI (`https://glpi.ints.org.br`) pela API REST, com login
-automático: cada chamada abre uma sessão com os tokens e a encerra ao final.
+Tools CrewAI para o GLPI (`https://glpi.ints.org.br`) pela API REST, com login automático:
+cada chamada abre uma sessão com os tokens e a encerra ao final. **O que cada tool consegue
+fazer é decidido pelo perfil do usuário do `GLPI_USER_TOKEN`** — recusas do GLPI voltam ao
+agente com a mensagem dele.
 
 | Tool | Classe | O agente informa | Devolve |
 |---|---|---|---|
 | Buscar chamados do GLPI | `GlpiTicketSearchTool` | `texto` (título/descrição), `status` (`abertos`, `novo`, `em_atendimento`, `pendente`, `solucionado`, `fechado`, `encerrados`, `todos`), `limite` (1–50) | Número, status, título, prioridade, categoria e datas, mais recentes primeiro |
 | Consultar chamado do GLPI | `GlpiTicketTool` | `chamado` (número ou link `ticket.form.php?id=N`) | Dados, requerentes/técnicos/grupos, descrição, acompanhamentos, tarefas, solução e anexos com link |
 | Baixar anexo do GLPI | `GlpiAttachmentTool` | `anexo` (link `document.send.php?docid=N` ou o número), `filename`, `subfolder` | Arquivo salvo: caminho, tamanho, tipo e SHA-256 |
+| Atualizar chamado do GLPI | `GlpiTicketUpdateTool` | `chamado`, `acao` (`acompanhamento`, `solucao`, `status`), `texto`, `status` (`pendente`, `em_atendimento`), `privado` | O que foi feito e o status atual relido do GLPI |
+| Operar no GLPI | `GlpiApiTool` | `acao` (`ler`, `listar`, `buscar`, `subitens`, `opcoes_busca`, `criar`, `atualizar`, `excluir`), `itemtype`, `id`, `subitemtype`, `dados`, `parametros` | JSON do GLPI (qualquer tipo de item) |
+
+### Travas de escrita (configuradas por quem monta a crew)
+
+| Campo | Padrão | Tool |
+|---|---|---|
+| `allowed_actions` | `acompanhamento`, `solucao`, `status` | Atualizar chamado |
+| `allow_private_followups` | `True` | Atualizar chamado |
+| `allowed_actions` | todas **exceto `excluir`** | Operar no GLPI |
+| `allowed_itemtypes` | `None` (todos) | Operar no GLPI |
+| `allow_purge` | `False` — excluir manda para a lixeira | Operar no GLPI |
+
+Criar/atualizar/excluir **nunca são repetidos automaticamente** (evita duplicar em falha de
+rede; a mensagem avisa para conferir no GLPI). Antes de alterar um chamado, a tool
+"Atualizar chamado" confirma que ele existe e é visível, e depois relê o status.
+
+Exemplo de crew somente leitura com a tool geral:
+`GlpiApiTool(allowed_actions=["ler", "listar", "buscar", "subitens", "opcoes_busca"])`.
 
 ```python
 from crewai import Agent
@@ -30,6 +51,13 @@ Para arquivos de outros sites, use o pacote `file-download-tool`.
 |---|---|
 | `GLPI_APP_TOKEN` | Configurar → Geral → API → cliente da API |
 | `GLPI_USER_TOKEN` | Minhas preferências → Chaves de acesso remoto → Token de API |
+| `GLPI_PROFILE` (opcional) | Nome ou id do perfil a ativar na sessão, ex.: `Technician` |
+
+A sessão da API abre no **perfil padrão** do usuário. Se ele tem vários perfis (ex.:
+Self-Service e Technician), defina `GLPI_PROFILE` para usar o certo — sem isso, um usuário
+técnico cujo padrão é Self-Service só enxerga os próprios chamados. Perfil inexistente para o
+usuário falha com `glpi_profile_not_found`, listando os disponíveis. Prefira o perfil com o
+mínimo de poder necessário (Technician em vez de Super-Admin).
 
 No CrewAI AMP, cadastre como variáveis de ambiente da crew. Localmente, copie
 `.env.example` para `.env` (ignorado pelo git). Os tokens nunca aparecem nas respostas, e

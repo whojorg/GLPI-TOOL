@@ -11,8 +11,10 @@ allow_private_networks, ssl_unverified_hosts, glpi_base_url, glpi_app_token, glp
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import os
+import re
 import socket
 import time
 import warnings
@@ -33,6 +35,8 @@ DEFAULT_SSL_UNVERIFIED_HOSTS: list[str] = ["glpi.ints.org.br"]
 DEFAULT_GLPI_BASE_URL = "https://glpi.ints.org.br"
 GLPI_APP_TOKEN_ENV = "GLPI_APP_TOKEN"
 GLPI_USER_TOKEN_ENV = "GLPI_USER_TOKEN"
+# Opcional: perfil (nome ou id) a ativar na sessão. Sem ele vale o perfil padrão do usuário.
+GLPI_PROFILE_ENV = "GLPI_PROFILE"
 
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 _REDIRECT_STATUS = {301, 302, 303, 307, 308}
@@ -57,6 +61,14 @@ def glpi_env_vars(purpose: str) -> list[EnvVar]:
         EnvVar(
             name=GLPI_USER_TOKEN_ENV,
             description=f"Token de API do usuário do GLPI ({purpose}).",
+            required=False,
+        ),
+        EnvVar(
+            name=GLPI_PROFILE_ENV,
+            description=(
+                "Perfil do GLPI a ativar na sessão, por nome ou id (ex.: Technician). "
+                "Opcional; sem ele vale o perfil padrão do usuário."
+            ),
             required=False,
         ),
     ]
@@ -195,12 +207,45 @@ class HttpMixin:
 
         headers = {"App-Token": app_token, "Session-Token": session_token}
         try:
+            self._glpi_switch_profile(session, headers)
             yield headers
         finally:
             try:
                 self._get_with_retries(session, f"{api}/killSession", headers).close()
             except Exception:  # noqa: BLE001 - encerrar a sessão é melhor esforço
                 pass
+
+    def _glpi_switch_profile(self, session: requests.Session, headers: dict[str, str]) -> None:
+        """Ativa o perfil de GLPI_PROFILE (nome ou id), se configurado."""
+        wanted = str(getattr(self, "glpi_profile", None) or os.environ.get(GLPI_PROFILE_ENV) or "").strip()
+        if not wanted:
+            return
+        api = self._glpi_api_url()
+        response = self._get_with_retries(session, f"{api}/getMyProfiles", {**headers, "Accept": "application/json"})
+        with response:
+            try:
+                profiles = response.json().get("myprofiles") or []
+            except (ValueError, AttributeError):
+                profiles = []
+        match = next(
+            (
+                p for p in profiles
+                if str(p.get("id")) == wanted or str(p.get("name", "")).strip().lower() == wanted.lower()
+            ),
+            None,
+        )
+        if match is None:
+            available = ", ".join(str(p.get("name")) for p in profiles) or "nenhum"
+            raise DownloadError(
+                f"o usuário do GLPI não tem o perfil '{wanted}' (disponíveis: {available}).",
+                code="glpi_profile_not_found",
+            )
+        response = self._glpi_call(
+            session, headers, "POST", "changeActiveProfile", json_body={"profiles_id": int(match["id"])}
+        )
+        with response:
+            if response.status_code != 200:
+                raise glpi_error(response)
 
     def _skip_ssl_verification(self, url: str) -> bool:
         host = (urlparse(url).hostname or "").lower().rstrip(".")
@@ -255,3 +300,100 @@ class HttpMixin:
                 raise DownloadError(
                     "resposta inesperada (não-JSON) da API do GLPI.", code="glpi_bad_response"
                 ) from None
+
+    def _glpi_call(
+        self,
+        session: requests.Session,
+        headers: dict[str, str],
+        method: str,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Any = None,
+    ) -> requests.Response:
+        """Qualquer método na API do GLPI. Devolve a resposta mesmo com status de erro
+        (use ``glpi_error``). Só GET é repetido em falha: escrita nunca, para não duplicar."""
+        method = method.upper()
+        url = f"{self._glpi_api_url()}/{path.lstrip('/')}"
+        if params:
+            url = requests.Request(method, url, params=params).prepare().url
+        self._check_scheme(url)
+        self._check_host(url)
+        verify = not self._skip_ssl_verification(url)
+        request_headers = {**headers, "Accept": "application/json"}
+        attempts = self.max_retries + 1 if method == "GET" else 1
+        last_exc: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                with warnings.catch_warnings():
+                    if not verify:
+                        warnings.simplefilter("ignore", InsecureRequestWarning)
+                    response = session.request(
+                        method,
+                        url,
+                        headers=request_headers,
+                        json=json_body,
+                        timeout=self.timeout,
+                        allow_redirects=False,
+                        verify=verify,
+                    )
+            except requests.exceptions.SSLError as exc:
+                raise DownloadError(
+                    "o certificado HTTPS do GLPI não pôde ser verificado.", code="ssl_error"
+                ) from exc
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                if method != "GET":
+                    raise DownloadError(
+                        f"falha de rede durante a alteração ({exc.__class__.__name__}); ela PODE ter "
+                        "sido aplicada. Confira no GLPI antes de repetir.",
+                        code="network_error_write",
+                    ) from exc
+                last_exc = exc
+            else:
+                if response.status_code in _REDIRECT_STATUS:
+                    response.close()
+                    raise DownloadError(
+                        "o GLPI respondeu com redirecionamento a uma requisição autenticada; "
+                        "cancelado para não expor as credenciais.",
+                        code="unsafe_redirect",
+                    )
+                if method == "GET" and response.status_code in _RETRYABLE_STATUS and attempt < attempts - 1:
+                    response.close()
+                    time.sleep(min(2**attempt, 10))
+                    continue
+                return response
+            if attempt < attempts - 1:
+                time.sleep(min(2**attempt, 10))
+        raise DownloadError(
+            f"falha de rede após {attempts} tentativas ({last_exc.__class__.__name__}).",
+            code="network_error",
+            retryable=True,
+        )
+
+
+_GLPI_ERROR_CODES = {
+    400: "glpi_bad_request",
+    401: "glpi_access_denied",
+    403: "glpi_access_denied",
+    404: "glpi_not_found",
+}
+
+
+def glpi_error(response: requests.Response) -> DownloadError:
+    """Converte uma resposta de erro do GLPI (``["ERROR_X", "mensagem"]``) em DownloadError."""
+    status = response.status_code
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, list):
+        detail = " — ".join(str(x) for x in body[:2])
+    elif isinstance(body, dict):
+        detail = str(body.get("message") or body)
+    else:
+        detail = ""
+    detail = re.sub(r"<[^>]+>", "", html.unescape(detail)).strip()[:500]
+    return DownloadError(
+        f"o GLPI recusou a operação (HTTP {status})" + (f": {detail}" if detail else "."),
+        code=_GLPI_ERROR_CODES.get(status, f"http_{status}"),
+        retryable=status in _RETRYABLE_STATUS,
+    )
