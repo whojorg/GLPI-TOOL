@@ -55,7 +55,7 @@ class GlpiAttachmentTool(HttpMixin, BaseTool):
 
     # ---- Configuração ----
     download_dir: str = "downloads"
-    max_size_mb: float = 50.0
+    max_size_mb: float = 200.0
     allowed_extensions: Optional[list[str]] = Field(
         default_factory=lambda: list(DEFAULT_ALLOWED_EXTENSIONS),
         description="Extensões permitidas. None libera qualquer extensão.",

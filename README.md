@@ -76,7 +76,7 @@ em chamados, tarefas e documentos.
 | `ssl_unverified_hosts` | `["glpi.ints.org.br"]` | todas — o servidor do GLPI não envia a cadeia intermediária do certificado |
 | `timeout`, `max_retries`, `max_redirects` | `30`, `2`, `5` | todas |
 | `max_items`, `max_chars` | `30`, `4000` | Consultar chamado |
-| `download_dir`, `max_size_mb`, `allowed_extensions`, `overwrite` | `downloads`, `50`, PDF/Office/imagens/ZIP/MSG/EML, `False` | Baixar anexo |
+| `download_dir`, `max_size_mb`, `allowed_extensions`, `overwrite` | `downloads`, `200`, PDF/Office/imagens/ZIP/MSG/EML, `False` | Baixar anexo |
 
 Falhas voltam como `ToolFailure` com `code`: `glpi_credentials_missing`, `glpi_auth_failed`,
 `glpi_access_denied`, `glpi_not_found`, `invalid_ticket`, `invalid_attachment`,
