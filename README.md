@@ -7,7 +7,7 @@ agente com a mensagem dele.
 
 | Tool | Classe | O agente informa | Devolve |
 |---|---|---|---|
-| Buscar chamados do GLPI | `GlpiTicketSearchTool` | `texto` (título/descrição), `status` (`abertos`, `novo`, `em_atendimento`, `pendente`, `solucionado`, `fechado`, `encerrados`, `todos`), `limite` (1–50) | Número, status, título, prioridade, categoria e datas, mais recentes primeiro |
+| Buscar chamados do GLPI | `GlpiTicketSearchTool` | `texto` (título/descrição), `status` (`abertos`, `novo`, `em_atendimento`, `pendente`, `solucionado`, `fechado`, `encerrados`, `todos`), `limite` (1–50), `atribuidos_a_mim` (só os chamados em que o usuário da automação é técnico), `pagina` | Número, status, título, prioridade, categoria e datas, mais recentes primeiro, com o total e aviso de próxima página |
 | Consultar chamado do GLPI | `GlpiTicketTool` | `chamado` (número ou link `ticket.form.php?id=N`) | Dados, requerentes/técnicos/grupos, descrição, acompanhamentos (com id), tarefas, solução e anexos do chamado e dos acompanhamentos públicos, com origem, data, link e o total no cabeçalho |
 | Baixar anexo do GLPI | `GlpiAttachmentTool` | `anexo` (link `document.send.php?docid=N` ou o número), `filename`, `subfolder` | Arquivo salvo: caminho, tamanho, tipo e SHA-256 |
 | Atualizar chamado do GLPI | `GlpiTicketUpdateTool` | `chamado`, `acao` (`acompanhamento`, `solucao`, `status`), `texto`, `status` (`pendente`, `em_atendimento`, `fechado`), `privado` | O que foi feito e o status atual relido do GLPI |

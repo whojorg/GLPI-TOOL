@@ -233,7 +233,7 @@ def test_busca_com_texto_e_status(glpi):
     assert q["criteria[1][criteria][0][field]"] == "1" and q["criteria[1][criteria][0][value]"] == "toner"
     assert q["criteria[1][criteria][1][link]"] == "OR" and q["criteria[1][criteria][1][field]"] == "21"
     assert q["range"] == "0-4" and q["sort"] == "19" and q["order"] == "DESC"
-    assert out.startswith("7 chamado(s) encontrado(s) (status 'pendente', texto 'toner'); mostrando 2")
+    assert out.startswith("7 chamado(s) encontrado(s) (status 'pendente', texto 'toner'); mostrando 1-2")
     assert "- #100 [Pendente] Impressora sem toner — prioridade Média, categoria Infra > Impressoras" in out
     assert "- #101 [Em atendimento (atribuído)] Acesso VPN — prioridade Muito alta, aberto" in out
     assert _FakeGlpi.killed == 1
@@ -243,6 +243,26 @@ def test_busca_padrao_so_abertos_sem_texto(glpi):
     GlpiTicketSearchTool(**_kw(glpi)).run()
     q = _FakeGlpi.last_search
     assert q["criteria[0][value]"] == "notold" and "criteria[1][link]" not in q and q["range"] == "0-9"
+
+
+def test_lista_chamados_atribuidos_a_mim_com_paginas(glpi):
+    out = GlpiTicketSearchTool(**_kw(glpi)).run(atribuidos_a_mim=True, limite=2)
+    q = _FakeGlpi.last_search
+    assert q["criteria[0][value]"] == "notold"
+    assert (q["criteria[1][link]"], q["criteria[1][field]"], q["criteria[1][searchtype]"], q["criteria[1][value]"]) == (
+        "AND", "5", "equals", "myself")
+    assert q["range"] == "0-1"
+    assert out.startswith("7 chamado(s) encontrado(s) (status 'abertos', atribuídos ao usuário configurado); mostrando 1-2")
+    assert "Há mais chamados: repita com pagina=2" in out
+    GlpiTicketSearchTool(**_kw(glpi)).run(atribuidos_a_mim=True, limite=2, pagina=2)
+    assert _FakeGlpi.last_search["range"] == "2-3"
+
+
+def test_atribuidos_a_mim_junto_com_texto(glpi):
+    GlpiTicketSearchTool(**_kw(glpi)).run(texto="toner", atribuidos_a_mim=True)
+    q = _FakeGlpi.last_search
+    assert q["criteria[1][criteria][0][value]"] == "toner"
+    assert q["criteria[2][field]"] == "5" and q["criteria[2][value]"] == "myself"
 
 
 def test_busca_valida_argumentos(glpi):

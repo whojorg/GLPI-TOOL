@@ -54,6 +54,7 @@ STATUS_FILTER = {
 F_NAME, F_ID, F_PRIORITY, F_CATEGORY, F_STATUS, F_OPENED, F_UPDATED, F_CONTENT = (
     1, 2, 3, 7, 12, 15, 19, 21,
 )
+F_TECHNICIAN = 5  # técnico atribuído (aceita o valor especial 'myself')
 
 
 class _GlpiReadTool(HttpMixin):
@@ -391,14 +392,23 @@ class GlpiTicketSearchInput(BaseModel):
         ),
     )
     limite: int = Field(10, ge=1, le=50, description="Quantos chamados listar (1 a 50), mais recentes primeiro.")
+    atribuidos_a_mim: bool = Field(
+        False,
+        description=(
+            "true = lista só os chamados em que o usuário do GLPI configurado (o desta automação) é "
+            "técnico atribuído. Use para listar a fila de trabalho antes de consultar os chamados."
+        ),
+    )
+    pagina: int = Field(1, ge=1, description="Página da lista (1 = os mais recentes). Use quando o total passar do limite.")
 
 
 class GlpiTicketSearchTool(_GlpiReadTool, BaseTool):
     name: str = "Buscar chamados do GLPI"
     description: str = (
-        "Busca chamados do GLPI por texto (título/descrição) e status e lista número, status, "
-        "título e datas, mais recentes primeiro. Para ver detalhes e anexos de um chamado, "
-        "use depois a tool 'Consultar chamado do GLPI'. Somente leitura."
+        "Lista ou busca chamados do GLPI por status, texto (título/descrição) e, com "
+        "atribuidos_a_mim=true, só os atribuídos ao usuário configurado; mostra número, status, "
+        "título, categoria e datas, mais recentes primeiro, com o total. Para ver detalhes e anexos "
+        "de um chamado, use depois a tool 'Consultar chamado do GLPI'. Somente leitura."
     )
     args_schema: Type[BaseModel] = GlpiTicketSearchInput
     env_vars: list[EnvVar] = Field(default_factory=lambda: glpi_env_vars("obrigatório"))
@@ -412,13 +422,22 @@ class GlpiTicketSearchTool(_GlpiReadTool, BaseTool):
     allow_private_networks: bool = False
     ssl_unverified_hosts: list[str] = Field(default_factory=lambda: list(DEFAULT_SSL_UNVERIFIED_HOSTS))
 
-    def _run(self, texto: Optional[str] = None, status: str = "abertos", limite: int = 10) -> Union[str, ToolFailure]:
+    def _run(
+        self,
+        texto: Optional[str] = None,
+        status: str = "abertos",
+        limite: int = 10,
+        atribuidos_a_mim: bool = False,
+        pagina: int = 1,
+    ) -> Union[str, ToolFailure]:
         if failure := self._check_configured():
             return failure
-        return self._call(lambda s, h: self._search(s, h, (texto or "").strip(), status, limite))
+        return self._call(
+            lambda s, h: self._search(s, h, (texto or "").strip(), status, limite, bool(atribuidos_a_mim), max(1, int(pagina or 1)))
+        )
 
-    def _search(self, session, headers, texto: str, status: str, limite: int) -> str:
-        params = _search_params(texto, STATUS_FILTER[status], limite)
+    def _search(self, session, headers, texto: str, status: str, limite: int, mine: bool = False, pagina: int = 1) -> str:
+        params = _search_params(texto, STATUS_FILTER[status], limite, mine, pagina)
         try:
             data = self._glpi_get_json(session, headers, "search/Ticket", params)
         except DownloadError as exc:
@@ -429,10 +448,18 @@ class GlpiTicketSearchTool(_GlpiReadTool, BaseTool):
             raise DownloadError("resposta inesperada da busca do GLPI.", code="glpi_bad_response")
         rows = data.get("data") or []
         total = data.get("totalcount", len(rows))
-        filtro = f"status '{status}'" + (f", texto '{texto}'" if texto else "")
+        filtro = (
+            f"status '{status}'"
+            + (", atribuídos ao usuário configurado" if mine else "")
+            + (f", texto '{texto}'" if texto else "")
+        )
         if not rows:
-            return f"Nenhum chamado encontrado ({filtro})."
-        out = [f"{total} chamado(s) encontrado(s) ({filtro}); mostrando {len(rows)}, mais recentes primeiro:"]
+            return f"Nenhum chamado encontrado ({filtro}" + (f", página {pagina}" if pagina > 1 else "") + ")."
+        first = (pagina - 1) * limite + 1
+        out = [
+            f"{total} chamado(s) encontrado(s) ({filtro}); mostrando {first}-{first + len(rows) - 1}, "
+            "mais recentes primeiro:"
+        ]
         for r in rows:
             g = lambda f: r.get(str(f))  # noqa: E731
             st = g(F_STATUS)
@@ -445,6 +472,8 @@ class GlpiTicketSearchTool(_GlpiReadTool, BaseTool):
                 + (f", categoria {cat}" if cat else "")
                 + f", aberto {g(F_OPENED)}, atualizado {g(F_UPDATED)}"
             )
+        if str(total).isdigit() and first + len(rows) - 1 < int(total):
+            out.append(f"Há mais chamados: repita com pagina={pagina + 1} (mesmos filtros) para ver os próximos.")
         out.append("Use 'Consultar chamado do GLPI' com o número para ver detalhes e anexos.")
         return "\n".join(out)
 
@@ -461,15 +490,26 @@ def _parse_ticket_id(value: Union[str, int]) -> Optional[int]:
     return None
 
 
-def _search_params(texto: str, status_value: str, limite: int) -> dict[str, str]:
+def _search_params(texto: str, status_value: str, limite: int, mine: bool = False, pagina: int = 1) -> dict[str, str]:
+    start = (max(1, pagina) - 1) * limite
     p: dict[str, str] = {
         "criteria[0][field]": str(F_STATUS),
         "criteria[0][searchtype]": "equals",
         "criteria[0][value]": status_value,
         "sort": str(F_UPDATED),
         "order": "DESC",
-        "range": f"0-{limite - 1}",
+        "range": f"{start}-{start + limite - 1}",
     }
+    if mine:  # técnico atribuído = o próprio usuário da sessão da API
+        k = 2 if texto else 1
+        p.update(
+            {
+                f"criteria[{k}][link]": "AND",
+                f"criteria[{k}][field]": str(F_TECHNICIAN),
+                f"criteria[{k}][searchtype]": "equals",
+                f"criteria[{k}][value]": "myself",
+            }
+        )
     if texto:
         p.update(
             {

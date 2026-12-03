@@ -129,6 +129,13 @@ class GlpiApiTool(_GlpiReadTool, BaseTool):
             return bad(f"a ação '{acao}' precisa de id.")
         if acao == "subitens" and not subitemtype:
             return bad("a ação 'subitens' precisa de subitemtype.")
+        if acao == "buscar" and not any(str(k).startswith("criteria") for k in (parametros or {})):
+            return bad(
+                "a ação 'buscar' precisa de critérios em parametros (ex.: {'criteria[0][field]': 12, "
+                "'criteria[0][searchtype]': 'equals', 'criteria[0][value]': 'notold'}); sem eles o GLPI "
+                "devolve todos os itens (centenas de milhares de chamados). Para listar os chamados atribuídos "
+                "ao usuário desta automação, use a tool 'Buscar chamados do GLPI' com atribuidos_a_mim=true."
+            )
         if acao in {"criar", "atualizar"} and not dados:
             return bad(f"a ação '{acao}' precisa de dados.")
         if acao == "excluir" and parametros and str(parametros.get("force_purge", "")).lower() in {"1", "true"} and not self.allow_purge:

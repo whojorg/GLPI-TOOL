@@ -297,6 +297,14 @@ def test_buscar_repassa_criterios(glpi):
     assert STATE.requests[-1][:3] == ("GET", "search/Ticket", {k: str(v) for k, v in params.items()})
 
 
+def test_buscar_sem_criterios_e_recusado(glpi):
+    failure = _fail(GlpiApiTool(**_kw(glpi)).run(acao="buscar", itemtype="Ticket", parametros={}), "invalid_argument")
+    assert "atribuidos_a_mim=true" in failure.message
+    failure = _fail(GlpiApiTool(**_kw(glpi)).run(acao="buscar", itemtype="Ticket", parametros={"range": "0-49"}),
+                    "invalid_argument")
+    assert STATE.requests == []
+
+
 def test_opcoes_busca_resumidas(glpi):
     out = _ok(GlpiApiTool(**_kw(glpi)).run(acao="opcoes_busca", itemtype="Ticket"))
     assert "1: Título (glpi_tickets.name)" in out and "12: Status (glpi_tickets.status)" in out
