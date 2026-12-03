@@ -197,6 +197,23 @@ def test_muda_para_pendente_com_justificativa(glpi):
     assert ("PUT", "Ticket/100", {}, {"input": {"status": 4}}) in STATE.requests
 
 
+def test_fecha_chamado_com_justificativa_antes(glpi):
+    out = _ok(GlpiTicketUpdateTool(**_kw(glpi)).run(
+        chamado="100", acao="status", status="fechado", texto="Chamado recusado."))
+    assert "para 'Fechado'" in out and "- Status atual: Fechado" in out
+    assert "Justificativa registrada no acompanhamento #1001." in out
+    writes = [(m, p) for m, p, *_ in STATE.requests if m in {"POST", "PUT"}]
+    assert writes == [("POST", "ITILFollowup"), ("PUT", "Ticket/100")]  # nota antes de fechar
+    assert STATE.tickets[100]["status"] == 6
+
+
+def test_fecha_chamado_sem_texto(glpi):
+    out = _ok(GlpiTicketUpdateTool(**_kw(glpi)).run(chamado="100", acao="status", status="fechado"))
+    assert "- Status atual: Fechado" in out
+    assert ("PUT", "Ticket/100", {}, {"input": {"status": 6}}) in STATE.requests
+    assert not STATE.followups
+
+
 def test_valida_argumentos_sem_chamar_o_glpi(glpi):
     tool = GlpiTicketUpdateTool(**_kw(glpi))
     _fail(tool.run(chamado="100", acao="acompanhamento"), "invalid_argument")

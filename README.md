@@ -8,9 +8,9 @@ agente com a mensagem dele.
 | Tool | Classe | O agente informa | Devolve |
 |---|---|---|---|
 | Buscar chamados do GLPI | `GlpiTicketSearchTool` | `texto` (título/descrição), `status` (`abertos`, `novo`, `em_atendimento`, `pendente`, `solucionado`, `fechado`, `encerrados`, `todos`), `limite` (1–50) | Número, status, título, prioridade, categoria e datas, mais recentes primeiro |
-| Consultar chamado do GLPI | `GlpiTicketTool` | `chamado` (número ou link `ticket.form.php?id=N`) | Dados, requerentes/técnicos/grupos, descrição, acompanhamentos, tarefas, solução e anexos com link |
+| Consultar chamado do GLPI | `GlpiTicketTool` | `chamado` (número ou link `ticket.form.php?id=N`) | Dados, requerentes/técnicos/grupos, descrição, acompanhamentos (com id), tarefas, solução e anexos do chamado e dos acompanhamentos públicos, com origem, data, link e o total no cabeçalho |
 | Baixar anexo do GLPI | `GlpiAttachmentTool` | `anexo` (link `document.send.php?docid=N` ou o número), `filename`, `subfolder` | Arquivo salvo: caminho, tamanho, tipo e SHA-256 |
-| Atualizar chamado do GLPI | `GlpiTicketUpdateTool` | `chamado`, `acao` (`acompanhamento`, `solucao`, `status`), `texto`, `status` (`pendente`, `em_atendimento`), `privado` | O que foi feito e o status atual relido do GLPI |
+| Atualizar chamado do GLPI | `GlpiTicketUpdateTool` | `chamado`, `acao` (`acompanhamento`, `solucao`, `status`), `texto`, `status` (`pendente`, `em_atendimento`, `fechado`), `privado` | O que foi feito e o status atual relido do GLPI |
 | Operar no GLPI | `GlpiApiTool` | `acao` (`ler`, `listar`, `buscar`, `subitens`, `opcoes_busca`, `criar`, `atualizar`, `excluir`), `itemtype`, `id`, `subitemtype`, `dados`, `parametros` | JSON do GLPI (qualquer tipo de item) |
 
 ### Travas de escrita (configuradas por quem monta a crew)
@@ -26,6 +26,15 @@ agente com a mensagem dele.
 Criar/atualizar/excluir **nunca são repetidos automaticamente** (evita duplicar em falha de
 rede; a mensagem avisa para conferir no GLPI). Antes de alterar um chamado, a tool
 "Atualizar chamado" confirma que ele existe e é visível, e depois relê o status.
+Ao fechar (`status='fechado'`) com `texto`, o acompanhamento com a justificativa é registrado
+antes do fechamento, porque chamado fechado não recebe acompanhamento.
+
+**Anexos de acompanhamentos:** no GLPI 10, o arquivo anexado dentro de um acompanhamento fica
+ligado ao acompanhamento (`ITILFollowup`), não ao chamado. A "Consultar chamado" lê os anexos
+de cada acompanhamento e mostra a origem de cada arquivo (`no chamado` ou `no acompanhamento #id`).
+Anexos de acompanhamentos **privados** (notas internas) só são contados, não listados, a menos
+que `include_private_followup_documents=True`. Se a leitura dos anexos de algum acompanhamento
+falhar, a lista traz o aviso `ATENÇÃO: lista incompleta`.
 
 Exemplo de crew somente leitura com a tool geral:
 `GlpiApiTool(allowed_actions=["ler", "listar", "buscar", "subitens", "opcoes_busca"])`.
@@ -75,7 +84,8 @@ em chamados, tarefas e documentos.
 | `glpi_base_url` | `https://glpi.ints.org.br` | todas |
 | `ssl_unverified_hosts` | `["glpi.ints.org.br"]` | todas — o servidor do GLPI não envia a cadeia intermediária do certificado |
 | `timeout`, `max_retries`, `max_redirects` | `30`, `2`, `5` | todas |
-| `max_items`, `max_chars` | `30`, `4000` | Consultar chamado |
+| `max_items`, `max_chars` | `30`, `4000` | Consultar chamado (acompanhamentos/tarefas/soluções) |
+| `max_documents`, `include_private_followup_documents` | `500`, `False` | Consultar chamado (anexos) |
 | `download_dir`, `max_size_mb`, `allowed_extensions`, `overwrite` | `downloads`, `200`, PDF/Office/imagens/ZIP/MSG/EML, `False` | Baixar anexo |
 
 Falhas voltam como `ToolFailure` com `code`: `glpi_credentials_missing`, `glpi_auth_failed`,

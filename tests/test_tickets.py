@@ -35,18 +35,35 @@ SUB = {
     ],
     "Group_Ticket": [{"groups_id": "Suporte N1", "type": 2}],
     "ITILFollowup": [
-        {"date": "2026-11-12 10:00:00", "users_id": "João Técnico", "content": "&#60;p&#62;Pedido feito&#60;/p&#62;", "is_private": 0},
-        {"date": "2026-11-11 08:00:00", "users_id": "Maria Silva", "content": "Alguma novidade?", "is_private": 0},
-        {"date": "2026-11-13 11:00:00", "users_id": "João Técnico", "content": "nota interna", "is_private": 1},
+        {"id": 701, "date": "2026-11-12 10:00:00", "users_id": "João Técnico", "content": "&#60;p&#62;Pedido feito&#60;/p&#62;", "is_private": 0},
+        {"id": 702, "date": "2026-11-11 08:00:00", "users_id": "Maria Silva", "content": "Alguma novidade?", "is_private": 0},
+        {"id": 703, "date": "2026-11-13 11:00:00", "users_id": "João Técnico", "content": "nota interna", "is_private": 1},
     ],
     "ITILSolution": [],
-    "Document_Item": [{"documents_id": 55}, {"documents_id": 56}],
+    "Document_Item": [
+        {"documents_id": 55, "date_creation": "2026-11-10 09:00:00"},
+        {"documents_id": 56, "date_creation": "2026-11-10 09:05:00"},
+    ],
+}
+# Anexos ligados aos acompanhamentos (no GLPI 10 eles não aparecem em Ticket/N/Document_Item).
+FOLLOWUP_DOCS = {
+    701: [{"documents_id": 57, "date_creation": "2026-11-12 10:00:00"}],
+    702: [],
+    703: [{"documents_id": 58, "date_creation": "2026-11-13 11:00:00"}],
+}
+DOCS = {
+    55: {"id": 55, "name": "Documento do chamado 100", "filename": "toner.pdf", "mime": "application/pdf"},
+    57: {"id": 57, "name": "Documento do chamado 100", "filename": "resposta.pdf", "mime": "application/pdf"},
+    58: {"id": 58, "name": "Documento do chamado 100", "filename": "interno.pdf", "mime": "application/pdf"},
 }
 
 
 class _FakeGlpi(BaseHTTPRequestHandler):
     last_search: dict = {}
     killed: int = 0
+    fail_followup: int = 0  # acompanhamento cujos anexos falham na leitura
+    fail_multi: bool = False
+    multi_calls: int = 0
 
     def log_message(self, *args):
         pass
@@ -76,8 +93,21 @@ class _FakeGlpi(BaseHTTPRequestHandler):
             return self._json(403, ["ERROR_RIGHT_MISSING"])
         if path.startswith("Ticket/100/"):
             return self._json(200, SUB.get(path.split("/")[-1], []))
-        if path == "Document/55":
-            return self._json(200, {"filename": "toner.pdf", "mime": "application/pdf"})
+        if path.startswith("ITILFollowup/") and path.endswith("/Document_Item"):
+            fid = int(path.split("/")[1])
+            if fid == _FakeGlpi.fail_followup:
+                return self._json(500, ["ERROR", "falha"])
+            return self._json(200, FOLLOWUP_DOCS.get(fid, []))
+        if path == "getMultipleItems":
+            _FakeGlpi.multi_calls += 1
+            if _FakeGlpi.fail_multi:
+                return self._json(500, ["ERROR", "falha"])
+            q = parse_qs(parsed.query)
+            ids = [int(v[0]) for k, v in q.items() if k.endswith("[items_id]")]
+            return self._json(200, [DOCS[i] for i in ids if i in DOCS])
+        if path in {"Document/55", "Document/57"}:
+            d = DOCS[int(path.split("/")[1])]
+            return self._json(200, {"filename": d["filename"], "mime": d["mime"]})
         if path == "Document/56":
             return self._json(403, ["ERROR_RIGHT_MISSING"])
         if path == "Ticket/200":
@@ -109,6 +139,9 @@ def glpi():
 def _reset(monkeypatch):
     _FakeGlpi.killed = 0
     _FakeGlpi.last_search = {}
+    _FakeGlpi.fail_followup = 0
+    _FakeGlpi.fail_multi = False
+    _FakeGlpi.multi_calls = 0
     monkeypatch.delenv("GLPI_APP_TOKEN", raising=False)
     monkeypatch.delenv("GLPI_USER_TOKEN", raising=False)
     monkeypatch.delenv("GLPI_PROFILE", raising=False)
@@ -133,8 +166,17 @@ def test_consulta_chamado_completo(glpi):
     assert "João Técnico (privado):" in out
     assert "## Tarefas\n(sem permissão para ver)" in out
     assert "## Solução" not in out  # vazio é omitido
-    assert f"docid 55: toner.pdf (application/pdf) → {glpi}/front/document.send.php?docid=55&tickets_id=100" in out
-    assert "docid 56: (nome indisponível)" in out
+    assert "## Anexos (3) — baixe com a tool 'Baixar anexo do GLPI'" in out
+    assert (f"- docid 55: toner.pdf (application/pdf) | no chamado | 2026-11-10 09:00:00 → "
+            f"{glpi}/front/document.send.php?docid=55&tickets_id=100") in out
+    assert "docid 56: (nome indisponível) | no chamado" in out
+    # anexo de acompanhamento público aparece, com a origem; o do privado só é contado
+    assert (f"- docid 57: resposta.pdf (application/pdf) | no acompanhamento #701 | 2026-11-12 10:00:00 → "
+            f"{glpi}/front/document.send.php?docid=57&tickets_id=100") in out
+    assert "interno.pdf" not in out
+    assert "(1 anexo(s) em acompanhamentos privados não listados" in out
+    assert "[2026-11-12 10:00:00] #701 João Técnico:" in out
+    assert _FakeGlpi.multi_calls == 1  # nomes lidos num lote só
     assert _FakeGlpi.killed == 1
 
 
@@ -216,3 +258,32 @@ def test_tokens_nao_aparecem(glpi):
         out = t.run(**kwargs)
         text = out if isinstance(out, str) else out.message
         assert APP not in text and USER not in text and SESSION not in text
+
+
+def test_anexos_de_acompanhamento_privado_quando_liberado(glpi):
+    out = GlpiTicketTool(**_kw(glpi), include_private_followup_documents=True).run(chamado="100")
+    assert "## Anexos (4)" in out
+    assert "docid 58: interno.pdf (application/pdf) | no acompanhamento #703 (privado)" in out
+    assert "acompanhamentos privados não listados" not in out
+
+
+def test_anexos_avisa_lista_incompleta(glpi):
+    _FakeGlpi.fail_followup = 702
+    out = GlpiTicketTool(**_kw(glpi)).run(chamado="100")
+    assert "ATENÇÃO: lista incompleta — não foi possível ler os anexos dos acompanhamentos #702 (http_500)." in out
+    assert "docid 57: resposta.pdf" in out  # os demais continuam listados
+
+
+def test_anexos_cortados_mostram_o_total(glpi):
+    out = GlpiTicketTool(**_kw(glpi), max_documents=1).run(chamado="100")
+    assert "## Anexos (3)" in out
+    assert "(mostrando os 1 mais recentes de 3;" in out
+    assert "docid 57: resposta.pdf" in out and "docid 55:" not in out
+
+
+def test_nomes_um_a_um_quando_o_lote_falha(glpi):
+    _FakeGlpi.fail_multi = True
+    out = GlpiTicketTool(**_kw(glpi)).run(chamado="100")
+    assert "docid 55: toner.pdf (application/pdf)" in out
+    assert "docid 57: resposta.pdf (application/pdf)" in out
+    assert "docid 56: (nome indisponível)" in out

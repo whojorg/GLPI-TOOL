@@ -24,7 +24,7 @@ from ._http import (
 from .tickets import STATUS, _GlpiReadTool, _parse_ticket_id
 
 Action = Literal["acompanhamento", "solucao", "status"]
-NEW_STATUS = {"em_atendimento": 2, "pendente": 4}
+NEW_STATUS = {"em_atendimento": 2, "pendente": 4, "fechado": 6}
 
 
 class GlpiTicketUpdateInput(BaseModel):
@@ -34,12 +34,17 @@ class GlpiTicketUpdateInput(BaseModel):
         description=(
             "'acompanhamento' = adiciona um acompanhamento (precisa de texto); "
             "'solucao' = registra a solução (precisa de texto; o GLPI marca o chamado como Solucionado); "
-            "'status' = muda o status (precisa de status; texto opcional vira acompanhamento explicando)."
+            "'status' = muda o status para pendente, em atendimento ou fechado (precisa de status; "
+            "texto opcional vira acompanhamento explicando)."
         ),
     )
     texto: Optional[str] = Field(None, description="Texto do acompanhamento ou da solução.")
-    status: Optional[Literal["pendente", "em_atendimento"]] = Field(
-        None, description="Novo status quando acao='status'."
+    status: Optional[Literal["pendente", "em_atendimento", "fechado"]] = Field(
+        None,
+        description=(
+            "Novo status quando acao='status'. 'fechado' encerra o chamado (normalmente depois de "
+            "registrar a solução); o GLPI pode recusar, conforme o perfil."
+        ),
     )
     privado: bool = Field(False, description="Acompanhamento privado (visível só para técnicos).")
 
@@ -48,7 +53,7 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
     name: str = "Atualizar chamado do GLPI"
     description: str = (
         "Altera um chamado do GLPI: adiciona acompanhamento (acao='acompanhamento' + texto), "
-        "registra solução (acao='solucao' + texto) ou muda o status para pendente/em atendimento "
+        "registra solução (acao='solucao' + texto) ou muda o status para pendente, em atendimento ou fechado "
         "(acao='status' + status, texto opcional como justificativa). Confirma o resultado "
         "relendo o chamado. O que é permitido depende do perfil do usuário do GLPI."
     )
@@ -95,7 +100,8 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
             return ToolFailure(message=f"a ação '{acao}' precisa de texto.", code="invalid_argument")
         if acao == "status" and status not in NEW_STATUS:
             return ToolFailure(
-                message="a ação 'status' precisa de status='pendente' ou 'em_atendimento'.", code="invalid_argument"
+                message="a ação 'status' precisa de status='pendente', 'em_atendimento' ou 'fechado'.",
+                code="invalid_argument",
             )
         if privado and not self.allow_private_followups:
             return ToolFailure(message="acompanhamentos privados não estão liberados para esta crew.", code="action_not_allowed")
@@ -112,10 +118,15 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
             sid = self._create(s, h, "ITILSolution", {"itemtype": "Ticket", "items_id": tid, "content": _to_html(texto)})
             lines.append(f"Solução #{sid} registrada no chamado #{tid}.")
         else:
+            # Chamado fechado não recebe acompanhamento: a justificativa vem antes do fechamento.
+            note_first = bool(texto) and status == "fechado"
+            if note_first:
+                fid = self._add_followup(s, h, tid, texto, privado)
             self._update(s, h, "Ticket", tid, {"status": NEW_STATUS[status]})
             lines.append(f"Status do chamado #{tid} alterado de '{STATUS.get(before, before)}' para '{STATUS[NEW_STATUS[status]]}'.")
-            if texto:
+            if texto and not note_first:
                 fid = self._add_followup(s, h, tid, texto, privado)
+            if texto:
                 lines.append(f"Justificativa registrada no acompanhamento #{fid}.")
         after = self._ticket_status(s, h, tid)
         lines.append(f"- Status atual: {STATUS.get(after, after)}")

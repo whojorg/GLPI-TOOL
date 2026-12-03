@@ -93,9 +93,10 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
     name: str = "Consultar chamado do GLPI"
     description: str = (
         "Lê um chamado do GLPI pelo número: título, status, prioridade, categoria, datas, "
-        "requerentes, técnicos, descrição, acompanhamentos, tarefas, solução e lista de "
-        "anexos. Cada anexo vem com um link que pode ser baixado com a tool "
-        "'Baixar arquivo da internet'. Somente leitura."
+        "requerentes, técnicos, descrição, acompanhamentos, tarefas, solução e a lista de "
+        "anexos do chamado e dos acompanhamentos públicos, com a origem e a data de cada um e o "
+        "total no cabeçalho. Cada anexo vem com um link que pode ser baixado com a tool "
+        "'Baixar anexo do GLPI'. Somente leitura."
     )
     args_schema: Type[BaseModel] = GlpiTicketInput
     env_vars: list[EnvVar] = Field(default_factory=lambda: glpi_env_vars("obrigatório"))
@@ -104,7 +105,17 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
     glpi_base_url: Optional[str] = DEFAULT_GLPI_BASE_URL
     glpi_app_token: Optional[str] = Field(default=None, repr=False)
     glpi_user_token: Optional[str] = Field(default=None, repr=False)
-    max_items: int = Field(default=30, description="Máximo de acompanhamentos/tarefas/anexos listados (os mais recentes).")
+    max_items: int = Field(default=30, description="Máximo de acompanhamentos/tarefas/soluções listados (os mais recentes).")
+    max_documents: int = Field(
+        default=500, description="Máximo de anexos listados (os mais recentes); o total sempre aparece no cabeçalho."
+    )
+    include_private_followup_documents: bool = Field(
+        default=False,
+        description=(
+            "Lista também os anexos de acompanhamentos privados (notas internas da equipe). "
+            "Por padrão eles só são contados, para não serem tratados como documentos do requerente."
+        ),
+    )
     max_chars: int = Field(default=4000, description="Máximo de caracteres por texto (descrição, acompanhamento...).")
     timeout: float = 30.0
     max_retries: int = 2
@@ -141,7 +152,7 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
         sub = lambda item: self._sub_items(session, headers, tid, item)  # noqa: E731
         actors, groups = sub("Ticket_User"), sub("Group_Ticket")
         followups, tasks, solutions = sub("ITILFollowup"), sub("TicketTask"), sub("ITILSolution")
-        documents = self._documents(session, headers, tid)
+        documents = self._documents(session, headers, tid, followups)
 
         out = [
             f"Chamado #{tid} — {_txt(t.get('name'))}",
@@ -188,24 +199,83 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
             return f"não foi possível ler ({exc.code})"
         return data if isinstance(data, list) else []
 
-    def _documents(self, session, headers, tid: int) -> Union[list[dict], str]:
+    def _documents(self, session, headers, tid: int, followups) -> Union[dict, str]:
+        """Anexos do chamado e dos acompanhamentos, mais recentes por último.
+
+        Num GLPI 10, o arquivo anexado num acompanhamento fica ligado ao ITILFollowup, não ao
+        chamado; por isso os acompanhamentos são lidos um a um. Devolve um texto se nem os
+        anexos do próprio chamado puderem ser lidos.
+        """
         try:
             links = self._glpi_get_json(session, headers, f"Ticket/{tid}/Document_Item", {"range": "0-999"})
         except DownloadError as exc:
             return "sem permissão para ver" if exc.code in {"http_401", "http_403"} else f"não foi possível ler ({exc.code})"
-        if not isinstance(links, list):
-            return []
-        docs = []
-        for link in links[-self.max_items :]:
+        found: dict[str, dict] = {}
+        for link in links if isinstance(links, list) else []:
             docid = link.get("documents_id")
-            info: dict[str, Any] = {"id": docid}
+            if docid is not None and str(docid) not in found:
+                found[str(docid)] = {
+                    "id": docid,
+                    "origem": "no chamado",
+                    "date": str(link.get("date_creation") or link.get("date") or ""),
+                }
+        private: set[str] = set()
+        failed: list = []
+        if isinstance(followups, str):
+            failed.append("todos (os acompanhamentos não puderam ser lidos)")
+        for f in followups if isinstance(followups, list) else []:
+            fid = f.get("id")
+            if fid is None:
+                continue
             try:
-                d = self._glpi_get_json(session, headers, f"Document/{docid}")
-                info.update(name=d.get("filename") or d.get("name"), mime=d.get("mime"))
+                flinks = self._glpi_get_json(session, headers, f"ITILFollowup/{fid}/Document_Item", {"range": "0-999"})
+            except DownloadError as exc:
+                failed.append(f"#{fid} ({exc.code})")
+                continue
+            for link in flinks if isinstance(flinks, list) else []:
+                docid = link.get("documents_id")
+                if docid is None or str(docid) in found:
+                    continue
+                if f.get("is_private") and not self.include_private_followup_documents:
+                    private.add(str(docid))
+                    continue
+                found[str(docid)] = {
+                    "id": docid,
+                    "origem": f"no acompanhamento #{fid}" + (" (privado)" if f.get("is_private") else ""),
+                    "date": str(link.get("date_creation") or link.get("date") or f.get("date") or ""),
+                }
+        docs = sorted(found.values(), key=lambda d: d["date"])
+        shown = docs[-self.max_documents :] if self.max_documents > 0 else []
+        names = self._document_names(session, headers, [d["id"] for d in shown])
+        for d in shown:
+            d.update(names.get(str(d["id"]), {}))
+        return {"docs": shown, "total": len(docs), "private": len(private - set(found)), "failed": failed}
+
+    def _document_names(self, session, headers, ids: list) -> dict[str, dict]:
+        """Nome do arquivo e tipo de cada documento: em lotes (getMultipleItems) e, se falhar, um a um."""
+        out: dict[str, dict] = {}
+        for start in range(0, len(ids), 50):
+            chunk = ids[start : start + 50]
+            params: dict[str, Any] = {}
+            for k, docid in enumerate(chunk):
+                params[f"items[{k}][itemtype]"] = "Document"
+                params[f"items[{k}][items_id]"] = docid
+            try:
+                data = self._glpi_get_json(session, headers, "getMultipleItems", params)
             except DownloadError:
-                pass  # o link de download ainda funciona; só não temos o nome
-            docs.append(info)
-        return docs
+                data = None
+            for d in data if isinstance(data, list) else []:
+                if isinstance(d, dict) and d.get("id") is not None:
+                    out[str(d["id"])] = {"name": d.get("filename") or d.get("name"), "mime": d.get("mime")}
+            for docid in chunk:
+                if str(docid) in out:
+                    continue
+                try:
+                    d = self._glpi_get_json(session, headers, f"Document/{docid}")
+                    out[str(docid)] = {"name": d.get("filename") or d.get("name"), "mime": d.get("mime")}
+                except DownloadError:
+                    pass  # o link de download ainda funciona; só não temos o nome
+        return out
 
     def _actors_lines(self, actors, groups) -> list[str]:
         if isinstance(actors, str):
@@ -235,21 +305,37 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
         for i in items[-self.max_items :]:
             who = _txt(i.get("users_id")) or "?"
             extra = " (privado)" if i.get("is_private") else ""
-            out += [f"[{i.get(date_key) or '?'}] {who}{extra}:", self._clip(i.get("content")) or "(sem texto)", ""]
+            ident = f" #{i['id']}" if i.get("id") is not None else ""
+            out += [f"[{i.get(date_key) or '?'}]{ident} {who}{extra}:", self._clip(i.get("content")) or "(sem texto)", ""]
         return out
 
     def _documents_lines(self, docs, tid: int) -> list[str]:
         if isinstance(docs, str):
             return ["", "## Anexos", f"({docs})"]
-        if not docs:
-            return ["", "## Anexos", "(nenhum)"]
-        out = ["", f"## Anexos ({len(docs)}) — baixe com a tool 'Baixar arquivo da internet'"]
-        for d in docs:
+        items, total = docs["docs"], docs["total"]
+        out = ["", f"## Anexos ({total}) — baixe com a tool 'Baixar anexo do GLPI'"]
+        if docs["failed"]:
+            out.append(
+                "ATENÇÃO: lista incompleta — não foi possível ler os anexos dos acompanhamentos "
+                + ", ".join(str(f) for f in docs["failed"]) + "."
+            )
+        if len(items) < total:
+            out.append(
+                f"(mostrando os {len(items)} mais recentes de {total}; os demais anexos do próprio chamado "
+                "podem ser lidos com 'Operar no GLPI', subitens Document_Item)"
+            )
+        if not total and not docs["failed"]:
+            out.append("(nenhum)")
+        for d in items:
             label = d.get("name") or "(nome indisponível)"
             mime = f" ({d['mime']})" if d.get("mime") else ""
             out.append(
-                f"- docid {d['id']}: {label}{mime} → "
+                f"- docid {d['id']}: {label}{mime} | {d['origem']} | {d.get('date') or '?'} → "
                 f"{self._base()}/front/document.send.php?docid={d['id']}&tickets_id={tid}"
+            )
+        if docs["private"]:
+            out.append(
+                f"({docs['private']} anexo(s) em acompanhamentos privados não listados: são notas internas da equipe)"
             )
         return out
 
