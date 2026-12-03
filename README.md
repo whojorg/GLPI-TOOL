@@ -19,6 +19,7 @@ agente com a mensagem dele.
 |---|---|---|
 | `allowed_actions` | `acompanhamento`, `solucao`, `status` | Atualizar chamado |
 | `allow_private_followups` | `True` | Atualizar chamado |
+| `allowed_statuses` | `pendente`, `em_atendimento`, `fechado` | Atualizar chamado (tire `fechado` para proibir fechar) |
 | `allowed_actions` | todas **exceto `excluir`** | Operar no GLPI |
 | `allowed_itemtypes` | `None` (todos) | Operar no GLPI |
 | `allow_purge` | `False` — excluir manda para a lixeira | Operar no GLPI |
@@ -31,10 +32,13 @@ antes do fechamento, porque chamado fechado não recebe acompanhamento.
 
 **Anexos de acompanhamentos:** no GLPI 10, o arquivo anexado dentro de um acompanhamento fica
 ligado ao acompanhamento (`ITILFollowup`), não ao chamado. A "Consultar chamado" lê os anexos
-de cada acompanhamento e mostra a origem de cada arquivo (`no chamado` ou `no acompanhamento #id`).
-Anexos de acompanhamentos **privados** (notas internas) só são contados, não listados, a menos
-que `include_private_followup_documents=True`. Se a leitura dos anexos de algum acompanhamento
-falhar, a lista traz o aviso `ATENÇÃO: lista incompleta`.
+de cada acompanhamento e mostra a origem de cada arquivo (`no chamado` ou
+`no acompanhamento #id de <autor>`), a data e o total no cabeçalho `Anexos (T)`. Ficam fora da
+lista e do total, só contados: anexos de acompanhamentos **privados** (notas internas; liste com
+`include_private_followup_documents=True`) e **imagens coladas no texto** (prints, logos de
+assinatura de e-mail). Anexos de tarefas e soluções (itens da equipe técnica) não são lidos.
+Se a leitura dos anexos de algum acompanhamento falhar, ou a lista passar de `max_documents`, a
+saída traz o aviso `lista incompleta`. Os nomes dos arquivos são lidos em lote (`getMultipleItems`).
 
 Exemplo de crew somente leitura com a tool geral:
 `GlpiApiTool(allowed_actions=["ler", "listar", "buscar", "subitens", "opcoes_busca"])`.

@@ -47,7 +47,10 @@ SUB = {
 }
 # Anexos ligados aos acompanhamentos (no GLPI 10 eles não aparecem em Ticket/N/Document_Item).
 FOLLOWUP_DOCS = {
-    701: [{"documents_id": 57, "date_creation": "2026-11-12 10:00:00"}],
+    701: [
+        {"documents_id": 57, "date_creation": "2026-11-12 10:00:00", "timeline_position": 1},
+        {"documents_id": 59, "date_creation": "2026-11-12 10:00:00", "timeline_position": -1},  # logo colado
+    ],
     702: [],
     703: [{"documents_id": 58, "date_creation": "2026-11-13 11:00:00"}],
 }
@@ -55,7 +58,9 @@ DOCS = {
     55: {"id": 55, "name": "Documento do chamado 100", "filename": "toner.pdf", "mime": "application/pdf"},
     57: {"id": 57, "name": "Documento do chamado 100", "filename": "resposta.pdf", "mime": "application/pdf"},
     58: {"id": 58, "name": "Documento do chamado 100", "filename": "interno.pdf", "mime": "application/pdf"},
+    59: {"id": 59, "name": "Documento do chamado 100", "filename": "image001.png", "mime": "image/png"},
 }
+FORBIDDEN_DOCS = {56}
 
 
 class _FakeGlpi(BaseHTTPRequestHandler):
@@ -104,7 +109,9 @@ class _FakeGlpi(BaseHTTPRequestHandler):
                 return self._json(500, ["ERROR", "falha"])
             q = parse_qs(parsed.query)
             ids = [int(v[0]) for k, v in q.items() if k.endswith("[items_id]")]
-            return self._json(200, [DOCS[i] for i in ids if i in DOCS])
+            if any(i in FORBIDDEN_DOCS or i not in DOCS for i in ids):  # no GLPI, um item proibido derruba o lote
+                return self._json(401, ["ERROR_RIGHT_MISSING", "Você não tem permissão"])
+            return self._json(200, [DOCS[i] for i in ids])
         if path in {"Document/55", "Document/57"}:
             d = DOCS[int(path.split("/")[1])]
             return self._json(200, {"filename": d["filename"], "mime": d["mime"]})
@@ -171,12 +178,13 @@ def test_consulta_chamado_completo(glpi):
             f"{glpi}/front/document.send.php?docid=55&tickets_id=100") in out
     assert "docid 56: (nome indisponível) | no chamado" in out
     # anexo de acompanhamento público aparece, com a origem; o do privado só é contado
-    assert (f"- docid 57: resposta.pdf (application/pdf) | no acompanhamento #701 | 2026-11-12 10:00:00 → "
-            f"{glpi}/front/document.send.php?docid=57&tickets_id=100") in out
-    assert "interno.pdf" not in out
-    assert "(1 anexo(s) em acompanhamentos privados não listados" in out
+    assert (f"- docid 57: resposta.pdf (application/pdf) | no acompanhamento #701 de João Técnico | "
+            f"2026-11-12 10:00:00 → {glpi}/front/document.send.php?docid=57&tickets_id=100") in out
+    assert "interno.pdf" not in out and "image001.png" not in out
+    assert "(1 imagem(ns) colada(s) no texto" in out
+    assert "(1 anexo(s) de acompanhamentos privados — notas internas da equipe — fora da lista e do total; não os leia)" in out
     assert "[2026-11-12 10:00:00] #701 João Técnico:" in out
-    assert _FakeGlpi.multi_calls == 1  # nomes lidos num lote só
+    assert _FakeGlpi.multi_calls > 1  # o 56 proibido derruba o lote; a divisão ao meio isola ele
     assert _FakeGlpi.killed == 1
 
 
@@ -263,27 +271,35 @@ def test_tokens_nao_aparecem(glpi):
 def test_anexos_de_acompanhamento_privado_quando_liberado(glpi):
     out = GlpiTicketTool(**_kw(glpi), include_private_followup_documents=True).run(chamado="100")
     assert "## Anexos (4)" in out
-    assert "docid 58: interno.pdf (application/pdf) | no acompanhamento #703 (privado)" in out
-    assert "acompanhamentos privados não listados" not in out
+    assert "docid 58: interno.pdf (application/pdf) | no acompanhamento #703 de João Técnico (privado)" in out
+    assert "acompanhamentos privados" not in out
 
 
-def test_anexos_avisa_lista_incompleta(glpi):
+def test_nomes_em_um_lote_quando_nenhum_e_proibido(glpi, monkeypatch):
+    monkeypatch.setitem(SUB, "Document_Item", [{"documents_id": 55, "date_creation": "2026-11-10 09:00:00"}])
+    out = GlpiTicketTool(**_kw(glpi)).run(chamado="100")
+    assert "docid 55: toner.pdf" in out and "docid 57: resposta.pdf" in out
+    assert _FakeGlpi.multi_calls == 1
+
+
+def test_anexos_avisa_lista_incompleta_e_para_com_glpi_instavel(glpi):
     _FakeGlpi.fail_followup = 702
     out = GlpiTicketTool(**_kw(glpi)).run(chamado="100")
-    assert "ATENÇÃO: lista incompleta — não foi possível ler os anexos dos acompanhamentos #702 (http_500)." in out
-    assert "docid 57: resposta.pdf" in out  # os demais continuam listados
+    assert ("ATENÇÃO: lista incompleta — não foi possível ler os anexos dos acompanhamentos: "
+            "#702 (http_500), demais 1 acompanhamento(s) não consultados.") in out
+    assert "docid 57: resposta.pdf" in out  # o que já foi lido continua listado
 
 
 def test_anexos_cortados_mostram_o_total(glpi):
     out = GlpiTicketTool(**_kw(glpi), max_documents=1).run(chamado="100")
     assert "## Anexos (3)" in out
-    assert "(mostrando os 1 mais recentes de 3;" in out
+    assert "(mostrando os 1 mais recentes de 3; lista incompleta: os mais antigos não foram listados)" in out
     assert "docid 57: resposta.pdf" in out and "docid 55:" not in out
 
 
-def test_nomes_um_a_um_quando_o_lote_falha(glpi):
+def test_lote_com_erro_passageiro_nao_insiste(glpi):
     _FakeGlpi.fail_multi = True
     out = GlpiTicketTool(**_kw(glpi)).run(chamado="100")
-    assert "docid 55: toner.pdf (application/pdf)" in out
-    assert "docid 57: resposta.pdf (application/pdf)" in out
-    assert "docid 56: (nome indisponível)" in out
+    assert _FakeGlpi.multi_calls == 1
+    assert "docid 55: (nome indisponível) | no chamado" in out  # o link continua valendo
+    assert "## Anexos (4)" in out  # sem o tipo, a imagem colada não é reconhecida e continua listada

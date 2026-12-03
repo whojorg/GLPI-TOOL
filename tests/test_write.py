@@ -21,6 +21,8 @@ class _State:
         self.followups, self.solutions, self.requests = {}, {}, []
         self.next_id = 1000
         self.fail_next_post_500 = False
+        self.refuse_close = False
+        self.ignore_status = False
         self.active_profile = 1
 
 
@@ -104,6 +106,10 @@ class _FakeGlpi(BaseHTTPRequestHandler):
             return self._send_redirect()
         if method == "PUT" and parts[0] == "Ticket":
             tid = int(parts[1])
+            if STATE.refuse_close and body["input"].get("status") == 6:
+                return self._json(400, ["ERROR_GLPI_UPDATE", "Transição de status não permitida"])
+            if STATE.ignore_status:
+                return self._json(200, [{str(tid): True, "message": ""}])
             STATE.tickets[tid].update(body["input"])
             return self._json(200, [{str(tid): True, "message": ""}])
         if method == "DELETE" and parts[0] == "Ticket":
@@ -212,6 +218,36 @@ def test_fecha_chamado_sem_texto(glpi):
     assert "- Status atual: Fechado" in out
     assert ("PUT", "Ticket/100", {}, {"input": {"status": 6}}) in STATE.requests
     assert not STATE.followups
+
+
+def test_fechar_chamado_ja_fechado_nao_escreve(glpi):
+    STATE.tickets[100]["status"] = 6
+    out = _ok(GlpiTicketUpdateTool(**_kw(glpi)).run(chamado="100", acao="status", status="fechado", texto="x"))
+    assert "já está fechado; nada foi alterado" in out
+    assert _writes() == []
+
+
+def test_fechamento_recusado_avisa_que_a_justificativa_ja_entrou(glpi):
+    STATE.refuse_close = True
+    failure = _fail(GlpiTicketUpdateTool(**_kw(glpi)).run(
+        chamado="100", acao="status", status="fechado", texto="Chamado recusado."), "glpi_bad_request")
+    assert "JÁ foi registrada no acompanhamento #1001" in failure.message
+    assert "use status='fechado' sem texto" in failure.message
+    assert failure.retryable is False
+    assert len(STATE.followups) == 1
+
+
+def test_status_ignorado_pelo_glpi_nao_e_relatado_como_feito(glpi):
+    STATE.ignore_status = True
+    out = _ok(GlpiTicketUpdateTool(**_kw(glpi)).run(chamado="100", acao="status", status="fechado"))
+    assert "NÃO ficou 'Fechado': continua 'Em atendimento (atribuído)'" in out
+    assert "alterado de" not in out
+
+
+def test_trava_de_status(glpi):
+    tool = GlpiTicketUpdateTool(**_kw(glpi, allowed_statuses=["pendente"]))
+    _fail(tool.run(chamado="100", acao="status", status="fechado"), "action_not_allowed")
+    assert STATE.requests == []
 
 
 def test_valida_argumentos_sem_chamar_o_glpi(glpi):

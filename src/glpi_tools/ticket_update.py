@@ -66,6 +66,10 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
         description="Ações que esta crew pode usar.",
     )
     allow_private_followups: bool = True
+    allowed_statuses: list[str] = Field(
+        default_factory=lambda: ["pendente", "em_atendimento", "fechado"],
+        description="Status que a ação 'status' pode aplicar (tire 'fechado' para proibir fechar chamados).",
+    )
 
     # ---- Conexão ----
     glpi_base_url: Optional[str] = DEFAULT_GLPI_BASE_URL
@@ -103,6 +107,11 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
                 message="a ação 'status' precisa de status='pendente', 'em_atendimento' ou 'fechado'.",
                 code="invalid_argument",
             )
+        if acao == "status" and status not in self.allowed_statuses:
+            return ToolFailure(
+                message=f"o status '{status}' não está liberado para esta crew (liberados: {', '.join(self.allowed_statuses)}).",
+                code="action_not_allowed",
+            )
         if privado and not self.allow_private_followups:
             return ToolFailure(message="acompanhamentos privados não estão liberados para esta crew.", code="action_not_allowed")
         return self._call(lambda s, h: self._apply(s, h, tid, acao, texto, status, privado))
@@ -110,6 +119,7 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
     # ------------------------------------------------------------------
     def _apply(self, s, h, tid: int, acao: str, texto: str, status: Optional[str], privado: bool) -> str:
         before = self._ticket_status(s, h, tid)  # confirma que o chamado existe e é visível
+        link = f"- Link: {self._base()}/front/ticket.form.php?id={tid}"
         lines: list[str] = []
         if acao == "acompanhamento":
             fid = self._add_followup(s, h, tid, texto, privado)
@@ -118,24 +128,41 @@ class GlpiTicketUpdateTool(_GlpiReadTool, BaseTool):
             sid = self._create(s, h, "ITILSolution", {"itemtype": "Ticket", "items_id": tid, "content": _to_html(texto)})
             lines.append(f"Solução #{sid} registrada no chamado #{tid}.")
         else:
-            # Chamado fechado não recebe acompanhamento: a justificativa vem antes do fechamento.
-            note_first = bool(texto) and status == "fechado"
-            if note_first:
-                fid = self._add_followup(s, h, tid, texto, privado)
-            self._update(s, h, "Ticket", tid, {"status": NEW_STATUS[status]})
-            lines.append(f"Status do chamado #{tid} alterado de '{STATUS.get(before, before)}' para '{STATUS[NEW_STATUS[status]]}'.")
-            if texto and not note_first:
-                fid = self._add_followup(s, h, tid, texto, privado)
-            if texto:
-                lines.append(f"Justificativa registrada no acompanhamento #{fid}.")
+            return self._change_status(s, h, tid, before, NEW_STATUS[status], texto, privado, link)
         after = self._ticket_status(s, h, tid)
-        lines.append(f"- Status atual: {STATUS.get(after, after)}")
-        lines.append(f"- Link: {self._base()}/front/ticket.form.php?id={tid}")
-        if acao == "status" and after != NEW_STATUS[status]:
-            lines.append(
-                "- Atenção: o GLPI aceitou a alteração, mas o status ficou diferente do pedido "
-                "(regras do GLPI ou do perfil podem ter mudado o resultado)."
-            )
+        lines += [f"- Status atual: {STATUS.get(after, after)}", link]
+        return "\n".join(lines)
+
+    def _change_status(self, s, h, tid: int, before: Any, wanted: int, texto: str, privado: bool, link: str) -> str:
+        closing = wanted == NEW_STATUS["fechado"]
+        if closing and before == wanted:
+            return f"O chamado #{tid} já está fechado; nada foi alterado.\n{link}"
+        # Chamado fechado não recebe acompanhamento: a justificativa vem antes do fechamento.
+        fid = self._add_followup(s, h, tid, texto, privado) if texto and closing else None
+        try:
+            self._update(s, h, "Ticket", tid, {"status": wanted})
+        except DownloadError as exc:
+            if fid is None:
+                raise
+            raise DownloadError(
+                f"a justificativa JÁ foi registrada no acompanhamento #{fid}, mas o chamado #{tid} não foi "
+                f"fechado: {exc}. Não repita o texto; para tentar de novo, use status='fechado' sem texto.",
+                code=exc.code,
+                retryable=False,
+            ) from None
+        if texto and fid is None:
+            fid = self._add_followup(s, h, tid, texto, privado)
+        after = self._ticket_status(s, h, tid)
+        if after == wanted:
+            lines = [f"Status do chamado #{tid} alterado de '{STATUS.get(before, before)}' para '{STATUS[wanted]}'."]
+        else:
+            lines = [
+                f"O GLPI aceitou o pedido, mas o chamado #{tid} NÃO ficou '{STATUS[wanted]}': continua "
+                f"'{STATUS.get(after, after)}' (regras do GLPI ou do perfil)."
+            ]
+        if fid is not None:
+            lines.append(f"Justificativa registrada no acompanhamento #{fid}.")
+        lines += [f"- Status atual: {STATUS.get(after, after)}", link]
         return "\n".join(lines)
 
     def _ticket_status(self, s, h, tid: int) -> Any:

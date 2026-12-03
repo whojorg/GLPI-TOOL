@@ -94,8 +94,8 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
     description: str = (
         "Lê um chamado do GLPI pelo número: título, status, prioridade, categoria, datas, "
         "requerentes, técnicos, descrição, acompanhamentos, tarefas, solução e a lista de "
-        "anexos do chamado e dos acompanhamentos públicos, com a origem e a data de cada um e o "
-        "total no cabeçalho. Cada anexo vem com um link que pode ser baixado com a tool "
+        "anexos do chamado e dos acompanhamentos públicos, com a origem (e o autor), a data de cada "
+        "um e o total no cabeçalho. Cada anexo vem com um link que pode ser baixado com a tool "
         "'Baixar anexo do GLPI'. Somente leitura."
     )
     args_schema: Type[BaseModel] = GlpiTicketInput
@@ -200,81 +200,108 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
         return data if isinstance(data, list) else []
 
     def _documents(self, session, headers, tid: int, followups) -> Union[dict, str]:
-        """Anexos do chamado e dos acompanhamentos, mais recentes por último.
+        """Anexos do chamado e dos acompanhamentos públicos, mais recentes por último.
 
         Num GLPI 10, o arquivo anexado num acompanhamento fica ligado ao ITILFollowup, não ao
-        chamado; por isso os acompanhamentos são lidos um a um. Devolve um texto se nem os
-        anexos do próprio chamado puderem ser lidos.
+        chamado; por isso os acompanhamentos são lidos um a um. Anexos de tarefas e soluções
+        (itens da equipe técnica) não entram. Devolve um texto se nem os anexos do próprio
+        chamado puderem ser lidos.
         """
         try:
             links = self._glpi_get_json(session, headers, f"Ticket/{tid}/Document_Item", {"range": "0-999"})
         except DownloadError as exc:
             return "sem permissão para ver" if exc.code in {"http_401", "http_403"} else f"não foi possível ler ({exc.code})"
         found: dict[str, dict] = {}
-        for link in links if isinstance(links, list) else []:
+
+        def add(link: dict, origem: str, fallback_date: Any = None) -> None:
             docid = link.get("documents_id")
-            if docid is not None and str(docid) not in found:
-                found[str(docid)] = {
-                    "id": docid,
-                    "origem": "no chamado",
-                    "date": str(link.get("date_creation") or link.get("date") or ""),
-                }
+            if docid is None or str(docid) in found:
+                return
+            found[str(docid)] = {
+                "id": docid,
+                "origem": origem,
+                "date": str(link.get("date_creation") or link.get("date") or fallback_date or ""),
+                "inline": str(link.get("timeline_position")) == "-1",  # imagem colada no texto
+            }
+
+        for link in links if isinstance(links, list) else []:
+            add(link, "no chamado")
+
         private: set[str] = set()
-        failed: list = []
+        failed: list[str] = []
         if isinstance(followups, str):
-            failed.append("todos (os acompanhamentos não puderam ser lidos)")
-        for f in followups if isinstance(followups, list) else []:
-            fid = f.get("id")
-            if fid is None:
-                continue
+            failed.append(f"os acompanhamentos não puderam ser lidos ({followups})")
+        pending = [f for f in followups if f.get("id") is not None] if isinstance(followups, list) else []
+        for n, f in enumerate(pending):
+            fid = f["id"]
             try:
                 flinks = self._glpi_get_json(session, headers, f"ITILFollowup/{fid}/Document_Item", {"range": "0-999"})
             except DownloadError as exc:
                 failed.append(f"#{fid} ({exc.code})")
+                if exc.retryable:  # GLPI instável: não insiste nos demais (cada um já teve retentativas)
+                    rest = len(pending) - n - 1
+                    if rest:
+                        failed.append(f"demais {rest} acompanhamento(s) não consultados")
+                    break
                 continue
+            author = _txt(f.get("users_id"))
             for link in flinks if isinstance(flinks, list) else []:
-                docid = link.get("documents_id")
-                if docid is None or str(docid) in found:
-                    continue
                 if f.get("is_private") and not self.include_private_followup_documents:
-                    private.add(str(docid))
+                    if link.get("documents_id") is not None and str(link["documents_id"]) not in found:
+                        private.add(str(link["documents_id"]))
                     continue
-                found[str(docid)] = {
-                    "id": docid,
-                    "origem": f"no acompanhamento #{fid}" + (" (privado)" if f.get("is_private") else ""),
-                    "date": str(link.get("date_creation") or link.get("date") or f.get("date") or ""),
-                }
-        docs = sorted(found.values(), key=lambda d: d["date"])
-        shown = docs[-self.max_documents :] if self.max_documents > 0 else []
-        names = self._document_names(session, headers, [d["id"] for d in shown])
-        for d in shown:
+                origem = f"no acompanhamento #{fid}" + (f" de {author}" if author else "")
+                origem += " (privado)" if f.get("is_private") else ""
+                add(link, origem, f.get("date"))
+
+        names = self._document_names(session, headers, [d["id"] for d in found.values()])
+        for d in found.values():
             d.update(names.get(str(d["id"]), {}))
-        return {"docs": shown, "total": len(docs), "private": len(private - set(found)), "failed": failed}
+        # Imagens coladas no texto (prints, logos de assinatura de e-mail) não são anexos de verdade.
+        inline = {k for k, d in found.items() if d["inline"] and str(d.get("mime") or "").startswith("image/")}
+        docs = sorted((d for k, d in found.items() if k not in inline), key=lambda d: d["date"])
+        shown = docs[-self.max_documents :] if self.max_documents > 0 else []
+        return {
+            "docs": shown,
+            "total": len(docs),
+            "private": len(private - set(found)),
+            "inline": len(inline),
+            "failed": failed,
+        }
 
     def _document_names(self, session, headers, ids: list) -> dict[str, dict]:
-        """Nome do arquivo e tipo de cada documento: em lotes (getMultipleItems) e, se falhar, um a um."""
+        """Nome do arquivo e tipo de cada documento, lidos em lotes com getMultipleItems.
+
+        No GLPI, um único documento proibido ou inexistente derruba o lote inteiro: nesse caso
+        o lote é dividido ao meio até isolar o documento. Com erro passageiro (5xx, 429, rede)
+        a leitura para, e esses anexos ficam sem nome (o link de download continua valendo).
+        """
         out: dict[str, dict] = {}
-        for start in range(0, len(ids), 50):
-            chunk = ids[start : start + 50]
+        state = {"stop": False}
+
+        def read(chunk: list) -> None:
+            if not chunk or state["stop"]:
+                return
             params: dict[str, Any] = {}
             for k, docid in enumerate(chunk):
                 params[f"items[{k}][itemtype]"] = "Document"
                 params[f"items[{k}][items_id]"] = docid
             try:
                 data = self._glpi_get_json(session, headers, "getMultipleItems", params)
-            except DownloadError:
-                data = None
+            except DownloadError as exc:
+                if exc.retryable:
+                    state["stop"] = True
+                elif len(chunk) > 1:
+                    half = len(chunk) // 2
+                    read(chunk[:half])
+                    read(chunk[half:])
+                return
             for d in data if isinstance(data, list) else []:
                 if isinstance(d, dict) and d.get("id") is not None:
                     out[str(d["id"])] = {"name": d.get("filename") or d.get("name"), "mime": d.get("mime")}
-            for docid in chunk:
-                if str(docid) in out:
-                    continue
-                try:
-                    d = self._glpi_get_json(session, headers, f"Document/{docid}")
-                    out[str(docid)] = {"name": d.get("filename") or d.get("name"), "mime": d.get("mime")}
-                except DownloadError:
-                    pass  # o link de download ainda funciona; só não temos o nome
+
+        for start in range(0, len(ids), 50):
+            read(ids[start : start + 50])
         return out
 
     def _actors_lines(self, actors, groups) -> list[str]:
@@ -315,14 +342,16 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
         items, total = docs["docs"], docs["total"]
         out = ["", f"## Anexos ({total}) — baixe com a tool 'Baixar anexo do GLPI'"]
         if docs["failed"]:
+            shown_failed = docs["failed"][:5] + (
+                [f"e mais {len(docs['failed']) - 5}"] if len(docs["failed"]) > 5 else []
+            )
             out.append(
-                "ATENÇÃO: lista incompleta — não foi possível ler os anexos dos acompanhamentos "
-                + ", ".join(str(f) for f in docs["failed"]) + "."
+                "ATENÇÃO: lista incompleta — não foi possível ler os anexos dos acompanhamentos: "
+                + ", ".join(shown_failed) + "."
             )
         if len(items) < total:
             out.append(
-                f"(mostrando os {len(items)} mais recentes de {total}; os demais anexos do próprio chamado "
-                "podem ser lidos com 'Operar no GLPI', subitens Document_Item)"
+                f"(mostrando os {len(items)} mais recentes de {total}; lista incompleta: os mais antigos não foram listados)"
             )
         if not total and not docs["failed"]:
             out.append("(nenhum)")
@@ -333,9 +362,11 @@ class GlpiTicketTool(_GlpiReadTool, BaseTool):
                 f"- docid {d['id']}: {label}{mime} | {d['origem']} | {d.get('date') or '?'} → "
                 f"{self._base()}/front/document.send.php?docid={d['id']}&tickets_id={tid}"
             )
+        if docs["inline"]:
+            out.append(f"({docs['inline']} imagem(ns) colada(s) no texto, como prints e assinaturas de e-mail, fora da lista e do total)")
         if docs["private"]:
             out.append(
-                f"({docs['private']} anexo(s) em acompanhamentos privados não listados: são notas internas da equipe)"
+                f"({docs['private']} anexo(s) de acompanhamentos privados — notas internas da equipe — fora da lista e do total; não os leia)"
             )
         return out
 
